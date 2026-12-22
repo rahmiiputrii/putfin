@@ -14,6 +14,7 @@ import {
   initialData,
   loadLegacyStore,
   loadStore,
+  loadTransactionLogs,
   saveStore,
   userCount,
 } from "./database.js";
@@ -192,9 +193,17 @@ app.put("/api/data", requireAuth, (request, response) => {
   }
   try {
     saveStore(request.user.id, { categories, transactions });
-    response.json({ saved: true });
+    response.set("Cache-Control", "no-store").json({ saved: true, ...loadStore(request.user.id) });
   } catch {
     response.status(500).json({ error: "Data keluarga tidak dapat disimpan." });
+  }
+});
+
+app.get("/api/transactions/:id/logs", requireAuth, (request, response) => {
+  try {
+    response.set("Cache-Control", "no-store").json({ logs: loadTransactionLogs(request.user.id, request.params.id) });
+  } catch {
+    response.status(500).json({ error: "Log transaksi tidak dapat dibaca." });
   }
 });
 

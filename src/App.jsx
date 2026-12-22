@@ -29,8 +29,14 @@ import {
   X,
 } from "lucide-react";
 
-const today = new Date();
-const todayString = toLocalDate(today);
+// The server runs in UTC (Vercel, Virginia) and stores timestamps in UTC.
+// Everything shown in the app uses Jakarta time (WIB).
+const appTimeZone = "Asia/Jakarta";
+const jakartaDate = new Intl.DateTimeFormat("en-CA", { timeZone: appTimeZone, year: "numeric", month: "2-digit", day: "2-digit" });
+const jakartaDateTime = new Intl.DateTimeFormat("id-ID", { timeZone: appTimeZone, day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
+const jakartaToday = () => jakartaDate.format(new Date());
+const formatWib = (value) => value ? `${jakartaDateTime.format(new Date(value))} WIB` : "";
+const todayString = jakartaToday();
 const thisMonth = todayString.slice(0, 7);
 const currency = new Intl.NumberFormat("id-ID", {
   style: "currency",
@@ -88,6 +94,8 @@ function App() {
   const [editingSubcategory, setEditingSubcategory] = useState(null);
   const [backupBusy, setBackupBusy] = useState(false);
   const [toast, setToast] = useState("");
+  const [logTarget, setLogTarget] = useState(null);
+  const [logEntries, setLogEntries] = useState(null);
   const backupInputRef = useRef(null);
 
   useEffect(() => {
@@ -189,6 +197,8 @@ function App() {
         body: JSON.stringify(nextStore),
       });
       if (!response.ok) throw new Error("Gagal menyimpan.");
+      const saved = await response.json();
+      setStore({ categories: saved.categories, transactions: saved.transactions });
       if (successMessage) setToast(successMessage);
       return true;
     } catch {
@@ -301,7 +311,7 @@ function App() {
     setType("expense");
     setAmount("");
     setCategory("");
-    setDate(todayString);
+    setDate(jakartaToday());
     setNote("");
   }
 
@@ -312,7 +322,7 @@ function App() {
       setToast("Lengkapi jumlah, kategori, dan tanggal dengan benar.");
       return;
     }
-    const transaction = { id: editingId ?? newId(), type, amount: parsedAmount, category, date, note: note.trim() };
+    const transaction = { ...(editingId ? transactions.find((item) => item.id === editingId) : {}), id: editingId ?? newId(), type, amount: parsedAmount, category, date, note: note.trim() };
     const nextTransactions = editingId
       ? transactions.map((item) => item.id === editingId ? transaction : item)
       : [...transactions, transaction];
@@ -339,6 +349,26 @@ function App() {
     await saveStore({ ...store, transactions: transactions.filter((item) => item.id !== transaction.id) }, "Catatan dihapus.");
   }
 
+  async function openTransactionLog(transaction) {
+    setLogTarget(transaction);
+    setLogEntries(null);
+    try {
+      const response = await fetch(`/api/transactions/${encodeURIComponent(transaction.id)}/logs`);
+      if (!response.ok) throw new Error();
+      setLogEntries((await response.json()).logs);
+    } catch {
+      setLogTarget(null);
+      setToast("Log transaksi tidak dapat dibaca.");
+    }
+  }
+
+  function describeLogChange(entry) {
+    if (entry.action !== "update" || !entry.before || !entry.after) return [];
+    const labels = { type: "Jenis", amount: "Nominal", category: "Kategori", date: "Tanggal", note: "Catatan" };
+    const show = (field, value) => field === "amount" ? currency.format(value) : field === "type" ? (value === "income" ? "Pemasukan" : "Pengeluaran") : value || "—";
+    return Object.keys(labels).filter((field) => entry.before[field] !== entry.after[field]).map((field) => `${labels[field]}: ${show(field, entry.before[field])} → ${show(field, entry.after[field])}`);
+  }
+
   async function exportHistory() {
     if (!visibleTransactions.length) {
       setToast("Tidak ada transaksi untuk diekspor.");
@@ -356,6 +386,10 @@ function App() {
         { header: "Kategori", key: "category", width: 30 },
         { header: "Catatan", key: "note", width: 34 },
         { header: "Nominal (Rp)", key: "amount", width: 18, style: { numFmt: "#,##0" } },
+        { header: "Dibuat oleh", key: "createdBy", width: 26 },
+        { header: "Dibuat (WIB)", key: "createdAt", width: 24 },
+        { header: "Diubah oleh", key: "updatedBy", width: 26 },
+        { header: "Diubah (WIB)", key: "updatedAt", width: 24 },
       ];
       worksheet.addRows(visibleTransactions.map((transaction) => ({
         date: transaction.date,
@@ -363,10 +397,14 @@ function App() {
         category: transaction.category,
         note: transaction.note,
         amount: transaction.amount,
+        createdBy: transaction.createdBy ?? "",
+        createdAt: formatWib(transaction.createdAt),
+        updatedBy: transaction.updatedBy ?? "",
+        updatedAt: formatWib(transaction.updatedAt),
       })));
       worksheet.getRow(1).font = { bold: true, color: { argb: "FFFFFFFF" } };
       worksheet.getRow(1).fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF183A32" } };
-      worksheet.autoFilter = { from: "A1", to: `E${visibleTransactions.length + 1}` };
+      worksheet.autoFilter = { from: "A1", to: `I${visibleTransactions.length + 1}` };
       worksheet.views = [{ state: "frozen", ySplit: 1 }];
       const buffer = await workbook.xlsx.writeBuffer();
       const blob = new Blob([buffer], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
@@ -561,7 +599,7 @@ function App() {
         {view === "history" && <section className="panel transaction-panel history-panel" aria-labelledby="transactions-heading">
           <div className="panel-header"><div><h2 className="panel-title" id="transactions-heading">Riwayat pencatatan</h2><p className="panel-kicker">{visibleTransactions.length} catatan {monthTransactions.length ? `· ${new Intl.DateTimeFormat("id-ID", { month: "long", year: "numeric" }).format(new Date(`${month}-15T12:00:00`))}` : "bulan ini"}</p></div><div className="history-actions"><button className="export-button" onClick={exportHistory} disabled={!visibleTransactions.length}><FileSpreadsheet size={15} /> Export Excel</button></div></div>
           <div className="filters"><label className="search-box"><Search size={15} /><input type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Cari catatan..." aria-label="Cari transaksi" /></label><label className="select-wrap"><select value={typeFilter} onChange={(event) => setTypeFilter(event.target.value)} aria-label="Filter jenis transaksi"><option value="all">Semua jenis</option><option value="expense">Pengeluaran</option><option value="income">Pemasukan</option></select><ChevronDown size={14} /></label></div>
-          <div className="transaction-list" aria-live="polite">{visibleTransactions.length ? visibleTransactions.map((transaction) => <article className="transaction-row" key={transaction.id}><div className="transaction-main"><div className={`transaction-mark ${transaction.type}`} style={{ "--category-color": categoryColor(transaction.category) }}>{transaction.type === "income" ? <ArrowDownLeft size={17} /> : <ArrowUpRight size={17} />}</div><div className="transaction-description"><div className="transaction-name">{transaction.note || transaction.category}</div><div className="transaction-meta">{transaction.category} <span>·</span> {new Intl.DateTimeFormat("id-ID", { day: "numeric", month: "short", year: "numeric" }).format(new Date(`${transaction.date}T12:00:00`))}</div></div></div><div className="transaction-side"><div className={`transaction-amount ${transaction.type}`}>{transaction.type === "income" ? "+" : "−"}{displayCurrency(transaction.amount)}</div><div className="row-actions"><button onClick={() => editTransaction(transaction)} aria-label="Ubah transaksi"><Pencil size={13} /><span>Ubah</span></button><button onClick={() => deleteTransaction(transaction)} aria-label="Hapus transaksi"><Trash2 size={13} /><span>Hapus</span></button></div></div></article>) : <div className="empty-state"><div className="empty-symbol">{query || typeFilter !== "all" ? <Search size={18} /> : <Wallet size={18} />}</div><strong>{query || typeFilter !== "all" ? "Catatan tidak ditemukan" : "Belum ada catatan bulan ini"}</strong><p>{query || typeFilter !== "all" ? "Coba kata kunci atau filter lain." : "Mulai catat pemasukan atau pengeluaran keluarga."}</p></div>}</div>
+          <div className="transaction-list" aria-live="polite">{visibleTransactions.length ? visibleTransactions.map((transaction) => <article className="transaction-row" key={transaction.id}><div className="transaction-main"><div className={`transaction-mark ${transaction.type}`} style={{ "--category-color": categoryColor(transaction.category) }}>{transaction.type === "income" ? <ArrowDownLeft size={17} /> : <ArrowUpRight size={17} />}</div><div className="transaction-description"><div className="transaction-name">{transaction.note || transaction.category}</div><div className="transaction-meta">{transaction.category} <span>·</span> {new Intl.DateTimeFormat("id-ID", { day: "numeric", month: "short", year: "numeric" }).format(new Date(`${transaction.date}T12:00:00`))}</div>{(transaction.createdBy || transaction.updatedBy) && <div className="transaction-audit">{transaction.createdBy && <span>Dibuat {transaction.createdBy} · {formatWib(transaction.createdAt)}</span>}{transaction.updatedBy && <span>Diubah {transaction.updatedBy} · {formatWib(transaction.updatedAt)}</span>}</div>}</div></div><div className="transaction-side"><div className={`transaction-amount ${transaction.type}`}>{transaction.type === "income" ? "+" : "−"}{displayCurrency(transaction.amount)}</div><div className="row-actions"><button onClick={() => editTransaction(transaction)} aria-label="Ubah transaksi"><Pencil size={13} /><span>Ubah</span></button><button onClick={() => openTransactionLog(transaction)} aria-label="Lihat log transaksi"><HistoryIcon size={13} /><span>Log</span></button><button onClick={() => deleteTransaction(transaction)} aria-label="Hapus transaksi"><Trash2 size={13} /><span>Hapus</span></button></div></div></article>) : <div className="empty-state"><div className="empty-symbol">{query || typeFilter !== "all" ? <Search size={18} /> : <Wallet size={18} />}</div><strong>{query || typeFilter !== "all" ? "Catatan tidak ditemukan" : "Belum ada catatan bulan ini"}</strong><p>{query || typeFilter !== "all" ? "Coba kata kunci atau filter lain." : "Mulai catat pemasukan atau pengeluaran keluarga."}</p></div>}</div>
         </section>}
 
         {view === "backup" && <section className="panel backup-panel" aria-labelledby="backup-heading">
@@ -584,6 +622,7 @@ function App() {
           </section>)}</div>
         </section>}
       </main>
+      {logTarget && <div className="modal-backdrop" onClick={() => setLogTarget(null)}><section className="category-dialog log-dialog" role="dialog" aria-modal="true" aria-labelledby="log-title" onClick={(event) => event.stopPropagation()}><div className="dialog-head"><div><h2 id="log-title">Log transaksi</h2><p>{logTarget.note || logTarget.category} · waktu dalam WIB</p></div><button className="icon-button" onClick={() => setLogTarget(null)} aria-label="Tutup log"><X size={16} /></button></div><div className="log-list">{logEntries === null ? <p className="log-empty">Memuat log...</p> : logEntries.length === 0 ? <p className="log-empty">Belum ada log. Transaksi ini dibuat sebelum pencatatan log aktif.</p> : logEntries.map((entry) => <article className="log-entry" key={entry.id}><div className="log-entry-head"><strong>{entry.action === "create" ? "Dibuat" : entry.action === "update" ? "Diubah" : "Dihapus"}</strong><span>{formatWib(entry.at)}</span></div><div className="log-entry-by">oleh {entry.by ?? "akun yang sudah dihapus"}</div>{describeLogChange(entry).map((line) => <div className="log-entry-change" key={line}>{line}</div>)}</article>)}</div></section></div>}
       {toast && <div className="toast" role="status" aria-live="polite">{toast}</div>}
     </div>
   );

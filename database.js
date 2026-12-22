@@ -87,12 +87,34 @@ db.exec(`
     expires_at INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS sessions_expiry_idx ON sessions(expires_at);
+  CREATE TABLE IF NOT EXISTS transaction_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    transaction_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    at TEXT NOT NULL,
+    before_json TEXT,
+    after_json TEXT
+  );
+  CREATE INDEX IF NOT EXISTS transaction_logs_lookup_idx ON transaction_logs(owner_user_id, transaction_id);
 `);
 
 const userColumns = db.pragma("table_info(users)");
 if (!userColumns.some((column) => column.name === "family_id")) {
   db.exec("ALTER TABLE users ADD COLUMN family_id TEXT");
 }
+
+const transactionColumns = db.pragma("table_info(transactions)").map((column) => column.name);
+for (const [name, definition] of [["created_at", "TEXT"], ["created_by", "INTEGER"], ["updated_at", "TEXT"], ["updated_by", "INTEGER"]]) {
+  if (!transactionColumns.includes(name)) db.exec(`ALTER TABLE transactions ADD COLUMN ${name} ${definition}`);
+}
+
+// Timestamps are always stored in UTC (ISO 8601), whatever the server's time zone is.
+// The app converts them to Asia/Jakarta (WIB) for display.
+const nowUtc = () => new Date().toISOString();
+const trackedFields = ["type", "amount", "category", "date", "note"];
+const pickTracked = (transaction) => Object.fromEntries(trackedFields.map((field) => [field, field === "note" ? transaction.note ?? "" : transaction[field]]));
 
 function makeInviteCode() {
   return randomBytes(8).toString("hex").toUpperCase().match(/.{1,4}/g).join("-");
@@ -115,8 +137,36 @@ function writeStoreRows(userId, store) {
   db.prepare("DELETE FROM transactions WHERE user_id = ?").run(userId);
   const insertCategory = db.prepare("INSERT INTO categories (user_id, id, position, name, items_json, type, color) VALUES (?, ?, ?, ?, ?, ?, ?)");
   store.categories.forEach((category, position) => insertCategory.run(userId, category.id, position, category.name, JSON.stringify(category.items), category.type ?? "expense", category.color ?? null));
-  const insertTransaction = db.prepare("INSERT INTO transactions (user_id, id, position, type, amount, category, date, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
-  store.transactions.forEach((transaction, position) => insertTransaction.run(userId, transaction.id, position, transaction.type, transaction.amount, transaction.category, transaction.date, transaction.note ?? ""));
+  const insertTransaction = db.prepare("INSERT INTO transactions (user_id, id, position, type, amount, category, date, note, created_at, created_by, updated_at, updated_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+  store.transactions.forEach((transaction, position) => insertTransaction.run(userId, transaction.id, position, transaction.type, transaction.amount, transaction.category, transaction.date, transaction.note ?? "", transaction.meta?.createdAt ?? null, transaction.meta?.createdBy ?? null, transaction.meta?.updatedAt ?? null, transaction.meta?.updatedBy ?? null));
+}
+
+// Compares the incoming store with what is saved and stamps who created or changed each
+// transaction. Client-sent metadata is ignored: the server is the only source of it.
+function stampAndLogTransactions(ownerId, actorId, incoming) {
+  const existingRows = db.prepare("SELECT id, type, amount, category, date, note, created_at, created_by, updated_at, updated_by FROM transactions WHERE user_id = ?").all(ownerId);
+  const existing = new Map(existingRows.map((row) => [row.id, row]));
+  const insertLog = db.prepare("INSERT INTO transaction_logs (owner_user_id, transaction_id, action, user_id, at, before_json, after_json) VALUES (?, ?, ?, ?, ?, ?, ?)");
+  const at = nowUtc();
+  const seen = new Set();
+  const transactions = incoming.map((transaction) => {
+    seen.add(transaction.id);
+    const after = pickTracked(transaction);
+    const previous = existing.get(transaction.id);
+    if (!previous) {
+      insertLog.run(ownerId, transaction.id, "create", actorId, at, null, JSON.stringify(after));
+      return { ...transaction, meta: { createdAt: at, createdBy: actorId, updatedAt: null, updatedBy: null } };
+    }
+    const before = pickTracked(previous);
+    const meta = { createdAt: previous.created_at, createdBy: previous.created_by, updatedAt: previous.updated_at, updatedBy: previous.updated_by };
+    if (JSON.stringify(before) === JSON.stringify(after)) return { ...transaction, meta };
+    insertLog.run(ownerId, transaction.id, "update", actorId, at, JSON.stringify(before), JSON.stringify(after));
+    return { ...transaction, meta: { ...meta, updatedAt: at, updatedBy: actorId } };
+  });
+  for (const row of existingRows) {
+    if (!seen.has(row.id)) insertLog.run(ownerId, row.id, "delete", actorId, at, JSON.stringify(pickTracked(row)), null);
+  }
+  return transactions;
 }
 
 export function loadLegacyStore() {
@@ -161,7 +211,8 @@ export function createFamilyAccount({ email, passwordSalt, passwordHash, familyC
     const name = familyName?.trim() || "Keluarga CatatUang";
     db.prepare("INSERT INTO families (id, name, invite_code, owner_user_id) VALUES (?, ?, ?, ?)").run(familyId, name, inviteCode, userId);
     db.prepare("UPDATE users SET family_id = ? WHERE id = ?").run(familyId, userId);
-    writeStoreRows(userId, initialStore ?? structuredClone(initialData));
+    const startingStore = initialStore ?? structuredClone(initialData);
+    writeStoreRows(userId, { ...startingStore, transactions: stampAndLogTransactions(userId, userId, startingStore.transactions) });
     return { user: { id: userId, email }, family: { id: familyId, name, inviteCode, ownerUserId: userId } };
   })();
 }
@@ -188,14 +239,52 @@ export function loadStore(userId) {
     type: row.type,
     ...(row.color ? { color: row.color } : {}),
   }));
-  const transactions = db.prepare("SELECT id, type, amount, category, date, note FROM transactions WHERE user_id = ? ORDER BY position").all(dataOwnerId);
+  const transactions = db.prepare(`
+    SELECT t.id, t.type, t.amount, t.category, t.date, t.note, t.created_at, t.updated_at, creator.email AS created_by_email, editor.email AS updated_by_email
+    FROM transactions t
+    LEFT JOIN users creator ON creator.id = t.created_by
+    LEFT JOIN users editor ON editor.id = t.updated_by
+    WHERE t.user_id = ? ORDER BY t.position
+  `).all(dataOwnerId).map((row) => ({
+    id: row.id,
+    type: row.type,
+    amount: row.amount,
+    category: row.category,
+    date: row.date,
+    note: row.note,
+    createdAt: row.created_at,
+    createdBy: row.created_by_email,
+    updatedAt: row.updated_at,
+    updatedBy: row.updated_by_email,
+  }));
   return { categories, transactions };
 }
 
 export function saveStore(userId, store) {
   const family = getFamilyByUserId(userId);
   if (!family) throw new Error("Akun tidak terhubung ke grup keluarga.");
-  db.transaction(() => writeStoreRows(family.owner_user_id, store))();
+  db.transaction(() => {
+    const transactions = stampAndLogTransactions(family.owner_user_id, userId, store.transactions);
+    writeStoreRows(family.owner_user_id, { ...store, transactions });
+  })();
+}
+
+export function loadTransactionLogs(userId, transactionId) {
+  const family = getFamilyByUserId(userId);
+  if (!family) return [];
+  return db.prepare(`
+    SELECT l.id, l.action, l.at, l.before_json, l.after_json, u.email
+    FROM transaction_logs l LEFT JOIN users u ON u.id = l.user_id
+    WHERE l.owner_user_id = ? AND l.transaction_id = ?
+    ORDER BY l.id DESC LIMIT 200
+  `).all(family.owner_user_id, transactionId).map((row) => ({
+    id: row.id,
+    action: row.action,
+    at: row.at,
+    by: row.email,
+    before: row.before_json ? JSON.parse(row.before_json) : null,
+    after: row.after_json ? JSON.parse(row.after_json) : null,
+  }));
 }
 
 export function createSession(tokenHash, userId, expiresAt) {
