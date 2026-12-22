@@ -1,0 +1,21 @@
+{
+  "id": "/",
+  "name": "CatatUang - Keuangan Keluarga",
+  "short_name": "CatatUang",
+  "description": "Pencatatan keuangan keluarga bersama.",
+  "lang": "id-ID",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "theme_color": "#183a32",
+  "background_color": "#f7f8f4",
+  "icons": [
+    {
+      "src": "/icons/catatuang.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
