@@ -9,17 +9,16 @@
   "scripts": {
     "dev": "concurrently -k \"node server.js\" \"vite --host 127.0.0.1\"",
     "build": "vite build",
-    "start": "node server.js"
+    "start": "node server.js",
+    "db:copy-to-turso": "node scripts/copy-to-turso.js"
   },
   "dependencies": {
+    "@libsql/client": "^0.18.0",
     "exceljs": "^4.4.0",
     "express": "^5.1.0",
     "lucide-react": "^1.94.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
-  },
-  "optionalDependencies": {
-    "better-sqlite3": "^11.10.0"
   },
   "devDependencies": {
     "@vitejs/plugin-react": "^4.7.0",
