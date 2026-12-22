@@ -47,7 +47,8 @@ db.pragma("busy_timeout = 5000");
 db.exec(`
   CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    email TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    email TEXT,
     password_salt TEXT NOT NULL,
     password_hash TEXT NOT NULL,
     family_id TEXT,
@@ -105,6 +106,38 @@ if (!userColumns.some((column) => column.name === "family_id")) {
   db.exec("ALTER TABLE users ADD COLUMN family_id TEXT");
 }
 
+export const usernamePattern = /^[a-z0-9._-]{3,32}$/;
+
+// Older databases identified users by email (NOT NULL). Rebuild the table so login uses a
+// username; existing users get the part of their email before "@" (made unique if needed).
+if (!db.pragma("table_info(users)").some((column) => column.name === "username")) {
+  db.pragma("foreign_keys = OFF");
+  db.transaction(() => {
+    db.exec(`CREATE TABLE users_new (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+      email TEXT,
+      password_salt TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      family_id TEXT,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )`);
+    const taken = new Set();
+    const insert = db.prepare("INSERT INTO users_new (id, username, email, password_salt, password_hash, family_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)");
+    for (const user of db.prepare("SELECT id, email, password_salt, password_hash, family_id, created_at FROM users ORDER BY id").all()) {
+      let base = String(user.email ?? "").split("@")[0].toLowerCase().replace(/[^a-z0-9._-]/g, "").slice(0, 28);
+      if (base.length < 3) base = `user${user.id}`;
+      let username = base;
+      for (let suffix = 2; taken.has(username); suffix += 1) username = `${base}${suffix}`;
+      taken.add(username);
+      insert.run(user.id, username, user.email, user.password_salt, user.password_hash, user.family_id, user.created_at);
+    }
+    db.exec("DROP TABLE users; ALTER TABLE users_new RENAME TO users;");
+    if (db.pragma("foreign_key_check").length) throw new Error("Migrasi username gagal: referensi pengguna rusak.");
+  })();
+  db.pragma("foreign_keys = ON");
+}
+
 const transactionColumns = db.pragma("table_info(transactions)").map((column) => column.name);
 for (const [name, definition] of [["created_at", "TEXT"], ["created_by", "INTEGER"], ["updated_at", "TEXT"], ["updated_by", "INTEGER"]]) {
   if (!transactionColumns.includes(name)) db.exec(`ALTER TABLE transactions ADD COLUMN ${name} ${definition}`);
@@ -121,7 +154,7 @@ function makeInviteCode() {
 }
 
 const assignExistingUsersToFamilies = db.transaction(() => {
-  const unassignedUsers = db.prepare("SELECT id, email FROM users WHERE family_id IS NULL").all();
+  const unassignedUsers = db.prepare("SELECT id FROM users WHERE family_id IS NULL").all();
   const insertFamily = db.prepare("INSERT INTO families (id, name, invite_code, owner_user_id) VALUES (?, ?, ?, ?)");
   const assignFamily = db.prepare("UPDATE users SET family_id = ? WHERE id = ?");
   for (const user of unassignedUsers) {
@@ -188,11 +221,12 @@ export function userCount() {
   return db.prepare("SELECT COUNT(*) AS count FROM users").get().count;
 }
 
-export function findUserByEmail(email) {
-  return db.prepare("SELECT id, email, password_salt, password_hash FROM users WHERE email = ?").get(email);
+// Accepts the username, or the old email for accounts created before usernames existed.
+export function findUserByLogin(login) {
+  return db.prepare("SELECT id, username, password_salt, password_hash FROM users WHERE username = ? OR (email IS NOT NULL AND email = ?)").get(login, login);
 }
 
-export function createFamilyAccount({ email, passwordSalt, passwordHash, familyCode, familyName, initialStore }) {
+export function createFamilyAccount({ username, passwordSalt, passwordHash, familyCode, familyName, initialStore }) {
   return db.transaction(() => {
     const normalizedCode = familyCode?.replace(/[\s-]/g, "").toUpperCase();
     const family = normalizedCode
@@ -200,10 +234,10 @@ export function createFamilyAccount({ email, passwordSalt, passwordHash, familyC
       : null;
     if (normalizedCode && !family) return { error: "family_not_found" };
 
-    const result = db.prepare("INSERT INTO users (email, password_salt, password_hash, family_id) VALUES (?, ?, ?, ?)").run(email, passwordSalt, passwordHash, family?.id ?? null);
+    const result = db.prepare("INSERT INTO users (username, password_salt, password_hash, family_id) VALUES (?, ?, ?, ?)").run(username, passwordSalt, passwordHash, family?.id ?? null);
     const userId = Number(result.lastInsertRowid);
     if (family) {
-      return { user: { id: userId, email }, family: { id: family.id, name: family.name, inviteCode: family.invite_code, ownerUserId: family.owner_user_id } };
+      return { user: { id: userId, username }, family: { id: family.id, name: family.name, inviteCode: family.invite_code, ownerUserId: family.owner_user_id } };
     }
 
     const familyId = randomUUID();
@@ -213,7 +247,7 @@ export function createFamilyAccount({ email, passwordSalt, passwordHash, familyC
     db.prepare("UPDATE users SET family_id = ? WHERE id = ?").run(familyId, userId);
     const startingStore = initialStore ?? structuredClone(initialData);
     writeStoreRows(userId, { ...startingStore, transactions: stampAndLogTransactions(userId, userId, startingStore.transactions) });
-    return { user: { id: userId, email }, family: { id: familyId, name, inviteCode, ownerUserId: userId } };
+    return { user: { id: userId, username }, family: { id: familyId, name, inviteCode, ownerUserId: userId } };
   })();
 }
 
@@ -240,7 +274,7 @@ export function loadStore(userId) {
     ...(row.color ? { color: row.color } : {}),
   }));
   const transactions = db.prepare(`
-    SELECT t.id, t.type, t.amount, t.category, t.date, t.note, t.created_at, t.updated_at, creator.email AS created_by_email, editor.email AS updated_by_email
+    SELECT t.id, t.type, t.amount, t.category, t.date, t.note, t.created_at, t.updated_at, creator.username AS created_by_name, editor.username AS updated_by_name
     FROM transactions t
     LEFT JOIN users creator ON creator.id = t.created_by
     LEFT JOIN users editor ON editor.id = t.updated_by
@@ -253,9 +287,9 @@ export function loadStore(userId) {
     date: row.date,
     note: row.note,
     createdAt: row.created_at,
-    createdBy: row.created_by_email,
+    createdBy: row.created_by_name,
     updatedAt: row.updated_at,
-    updatedBy: row.updated_by_email,
+    updatedBy: row.updated_by_name,
   }));
   return { categories, transactions };
 }
@@ -273,7 +307,7 @@ export function loadTransactionLogs(userId, transactionId) {
   const family = getFamilyByUserId(userId);
   if (!family) return [];
   return db.prepare(`
-    SELECT l.id, l.action, l.at, l.before_json, l.after_json, u.email
+    SELECT l.id, l.action, l.at, l.before_json, l.after_json, u.username
     FROM transaction_logs l LEFT JOIN users u ON u.id = l.user_id
     WHERE l.owner_user_id = ? AND l.transaction_id = ?
     ORDER BY l.id DESC LIMIT 200
@@ -281,7 +315,7 @@ export function loadTransactionLogs(userId, transactionId) {
     id: row.id,
     action: row.action,
     at: row.at,
-    by: row.email,
+    by: row.username,
     before: row.before_json ? JSON.parse(row.before_json) : null,
     after: row.after_json ? JSON.parse(row.after_json) : null,
   }));
@@ -292,7 +326,7 @@ export function createSession(tokenHash, userId, expiresAt) {
 }
 
 export function findSession(tokenHash, now) {
-  return db.prepare("SELECT users.id, users.email, sessions.expires_at FROM sessions JOIN users ON users.id = sessions.user_id WHERE sessions.token_hash = ? AND sessions.expires_at > ?").get(tokenHash, now);
+  return db.prepare("SELECT users.id, users.username, sessions.expires_at FROM sessions JOIN users ON users.id = sessions.user_id WHERE sessions.token_hash = ? AND sessions.expires_at > ?").get(tokenHash, now);
 }
 
 export function deleteSession(tokenHash) {

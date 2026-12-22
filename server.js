@@ -9,7 +9,7 @@ import {
   deleteSession,
   findSession,
   getFamilyInfo,
-  findUserByEmail,
+  findUserByLogin,
   isValidStore,
   initialData,
   loadLegacyStore,
@@ -17,6 +17,7 @@ import {
   loadTransactionLogs,
   saveStore,
   userCount,
+  usernamePattern,
 } from "./database.js";
 
 const app = express();
@@ -29,12 +30,8 @@ const loginAttempts = new Map();
 
 app.use(express.json({ limit: "10mb" }));
 
-function normalizeEmail(value) {
-  return typeof value === "string" ? value.trim().toLowerCase() : "";
-}
-
-function isValidEmail(email) {
-  return email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+function normalizeLogin(value) {
+  return typeof value === "string" ? value.trim().toLowerCase().slice(0, 254) : "";
 }
 
 function readSessionToken(request) {
@@ -105,7 +102,7 @@ app.get("/api/auth/me", (request, response) => {
     response.set("Cache-Control", "no-store").json({ user: null });
     return;
   }
-  response.set("Cache-Control", "no-store").json({ user: { id: user.id, email: user.email } });
+  response.set("Cache-Control", "no-store").json({ user: { id: user.id, username: user.username } });
 });
 
 app.get("/api/family", requireAuth, (request, response) => {
@@ -118,20 +115,20 @@ app.get("/api/family", requireAuth, (request, response) => {
 });
 
 app.post("/api/auth/register", async (request, response) => {
-  const email = normalizeEmail(request.body?.email);
+  const username = normalizeLogin(request.body?.username);
   const password = request.body?.password;
   const familyCode = typeof request.body?.familyCode === "string" ? request.body.familyCode.trim() : "";
   const familyName = typeof request.body?.familyName === "string" ? request.body.familyName.trim() : "";
   const passwordLength = typeof password === "string" ? Array.from(password).length : 0;
-  if (!isValidEmail(email) || passwordLength < 10 || passwordLength > maxPasswordLength || familyCode.length > 32 || familyName.length > 80) {
-    response.status(400).json({ error: "Periksa email, kata sandi (10–128 karakter), nama keluarga, dan kode undangan." });
+  if (!usernamePattern.test(username) || passwordLength < 10 || passwordLength > maxPasswordLength || familyCode.length > 32 || familyName.length > 80) {
+    response.status(400).json({ error: "Periksa username (3–32 huruf kecil, angka, titik, garis bawah, atau strip), kata sandi (10–128 karakter), nama keluarga, dan kode undangan." });
     return;
   }
   const passwordSalt = randomBytes(16).toString("hex");
   const passwordHash = (await scrypt(password, passwordSalt, 64)).toString("hex");
   try {
     const initialStore = familyCode ? undefined : userCount() === 0 ? loadLegacyStore() : structuredClone(initialData);
-    const account = createFamilyAccount({ email, passwordSalt, passwordHash, familyCode, familyName, initialStore });
+    const account = createFamilyAccount({ username, passwordSalt, passwordHash, familyCode, familyName, initialStore });
     if (account.error === "family_not_found") {
       response.status(404).json({ error: "Kode undangan keluarga tidak ditemukan." });
       return;
@@ -140,7 +137,7 @@ app.post("/api/auth/register", async (request, response) => {
     response.status(201).json({ user: account.user, family: account.family });
   } catch (error) {
     if (error.code === "SQLITE_CONSTRAINT_UNIQUE") {
-      response.status(409).json({ error: "Email tersebut sudah terdaftar." });
+      response.status(409).json({ error: "Username tersebut sudah dipakai." });
       return;
     }
     response.status(500).json({ error: "Akun tidak dapat dibuat." });
@@ -148,26 +145,26 @@ app.post("/api/auth/register", async (request, response) => {
 });
 
 app.post("/api/auth/login", async (request, response) => {
-  const email = normalizeEmail(request.body?.email);
+  const login = normalizeLogin(request.body?.username);
   const password = request.body?.password;
-  const key = `${request.ip}:${email}`;
+  const key = `${request.ip}:${login}`;
   if (isLoginRateLimited(key)) {
     response.status(429).json({ error: "Terlalu banyak percobaan. Coba lagi dalam 15 menit." });
     return;
   }
-  const user = findUserByEmail(email);
+  const user = login ? findUserByLogin(login) : null;
   const validPasswordInput = typeof password === "string" && Array.from(password).length <= maxPasswordLength;
   const passwordHash = user && validPasswordInput ? await scrypt(password, user.password_salt, 64) : randomBytes(64);
   const storedHash = user ? Buffer.from(user.password_hash, "hex") : Buffer.alloc(64);
   const matches = Boolean(user && storedHash.length === passwordHash.length && timingSafeEqual(storedHash, passwordHash));
   if (!matches) {
     recordFailedLogin(key);
-    response.status(401).json({ error: "Email atau kata sandi salah." });
+    response.status(401).json({ error: "Username atau kata sandi salah." });
     return;
   }
   loginAttempts.delete(key);
   issueSession(user.id, response);
-  response.set("Cache-Control", "no-store").json({ user: { id: user.id, email: user.email } });
+  response.set("Cache-Control", "no-store").json({ user: { id: user.id, username: user.username } });
 });
 
 app.post("/api/auth/logout", (request, response) => {

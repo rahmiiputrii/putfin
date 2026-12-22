@@ -208,7 +208,7 @@ function App() {
     }
   }
 
-  async function authenticate({ email, password, mode, familyCode, familyName }) {
+  async function authenticate({ username, password, mode, familyCode, familyName }) {
     setAuthBusy(true);
     setAuthError("");
     try {
@@ -216,7 +216,7 @@ function App() {
       const response = await fetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email, password, familyCode, familyName }),
+        body: JSON.stringify({ username, password, familyCode, familyName }),
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || "Autentikasi gagal.");
@@ -537,11 +537,11 @@ function App() {
         <button className={`side-link ${view === "backup" ? "active" : ""}`} onClick={() => setView("backup")} aria-current={view === "backup" ? "page" : undefined}><Download size={17} /><span>Backup data</span></button>
         <div className="side-spacer" />
         <div className="family-note"><House size={16} /><strong>Rapi sedikit demi sedikit.</strong><p>Catat yang masuk dan keluar. Biar rencana keluarga tetap terasa ringan.</p></div>
-        <div className="account-footer"><span title={currentUser.email}>{currentUser.email}</span><button className="logout-button" onClick={logout} aria-label="Keluar"><LogOut size={15} /></button></div>
+        <div className="account-footer"><span title={currentUser.username}>{currentUser.username}</span><button className="logout-button" onClick={logout} aria-label="Keluar"><LogOut size={15} /></button></div>
       </aside>
 
       <main className="main">
-        <div className="mobile-brand"><div className="mobile-brand-name"><div className="brand-mark">c.</div><div className="brand-name">CatatUang</div></div><button className="logout-button" onClick={logout} aria-label={`Keluar dari ${currentUser.email}`} title={`Keluar dari ${currentUser.email}`}><LogOut size={15} /></button></div>
+        <div className="mobile-brand"><div className="mobile-brand-name"><div className="brand-mark">c.</div><div className="brand-name">CatatUang</div></div><button className="logout-button" onClick={logout} aria-label={`Keluar dari ${currentUser.username}`} title={`Keluar dari ${currentUser.username}`}><LogOut size={15} /></button></div>
         <header className="topbar">
           <div><p className="eyebrow">Keuangan rumah tangga</p><h1>{view === "dashboard" ? "Dashboard" : view === "entry" ? "Pencatatan" : view === "history" ? "Riwayat pencatatan" : view === "categories" ? "Kategori" : "Backup data"}</h1></div>
           <div className="top-actions">
@@ -632,14 +632,14 @@ export default App;
 
 function AuthScreen({ hasUsers, busy, error, onSubmit }) {
   const [mode, setMode] = useState(hasUsers ? "login" : "create");
-  const [email, setEmail] = useState("");
+  const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [familyName, setFamilyName] = useState("");
   const [familyCode, setFamilyCode] = useState("");
 
   function submit(event) {
     event.preventDefault();
-    onSubmit({ email: email.trim(), password, mode, familyName: familyName.trim(), familyCode: familyCode.trim() });
+    onSubmit({ username: username.trim().toLowerCase(), password, mode, familyName: familyName.trim(), familyCode: familyCode.trim() });
   }
 
   return (
@@ -653,7 +653,7 @@ function AuthScreen({ hasUsers, busy, error, onSubmit }) {
         <form className="auth-form" onSubmit={submit}>
           {mode === "create" && <div className="field"><label htmlFor="auth-family-name">Nama keluarga</label><input id="auth-family-name" type="text" value={familyName} onChange={(event) => setFamilyName(event.target.value)} maxLength={80} placeholder="Contoh: Keluarga Putri" required /></div>}
           {mode === "join" && <div className="field"><label htmlFor="auth-family-code">Kode undangan</label><input id="auth-family-code" type="text" value={familyCode} onChange={(event) => setFamilyCode(event.target.value.toUpperCase())} maxLength={32} autoComplete="off" placeholder="XXXX-XXXX-XXXX-XXXX" required /></div>}
-          <div className="field"><label htmlFor="auth-email">Email</label><input id="auth-email" type="email" value={email} onChange={(event) => setEmail(event.target.value)} autoComplete="email" maxLength={254} required /></div>
+          <div className="field"><label htmlFor="auth-username">Username</label>{mode === "login" ? <input id="auth-username" type="text" value={username} onChange={(event) => setUsername(event.target.value)} autoComplete="username" autoCapitalize="none" spellCheck={false} maxLength={254} required /> : <input id="auth-username" type="text" value={username} onChange={(event) => setUsername(event.target.value.toLowerCase())} autoComplete="username" autoCapitalize="none" spellCheck={false} minLength={3} maxLength={32} pattern="[a-z0-9._\-]{3,32}" title="3–32 karakter: huruf kecil, angka, titik, garis bawah, atau strip" placeholder="contoh: rahmi" required />}{mode !== "login" && <span className="auth-hint">3–32 karakter: huruf kecil, angka, titik (.), garis bawah (_), atau strip (-).</span>}</div>
           <div className="field"><label htmlFor="auth-password">Kata sandi</label><input id="auth-password" type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete={mode === "login" ? "current-password" : "new-password"} minLength={mode === "login" ? 1 : 10} maxLength={128} required /><span className="auth-hint">{mode === "login" ? "Gunakan kata sandi akun Anda." : "Gunakan minimal 10 karakter."}</span></div>
           {error && <p className="auth-error" role="alert">{error}</p>}
           <button className="save-button auth-submit" type="submit" disabled={busy}>{busy ? "Memproses..." : mode === "login" ? "Masuk" : mode === "join" ? "Gabung keluarga" : "Buat keluarga"}</button>
