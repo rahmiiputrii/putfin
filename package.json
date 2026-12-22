@@ -12,12 +12,14 @@
     "start": "node server.js"
   },
   "dependencies": {
-    "better-sqlite3": "^11.10.0",
     "exceljs": "^4.4.0",
     "express": "^5.1.0",
     "lucide-react": "^1.94.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
+  },
+  "optionalDependencies": {
+    "better-sqlite3": "^11.10.0"
   },
   "devDependencies": {
     "@vitejs/plugin-react": "^4.7.0",
