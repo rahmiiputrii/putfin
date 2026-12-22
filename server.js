@@ -1,0 +1,203 @@
+import express from "express";
+import { createHash, randomBytes, scrypt as scryptCallback, timingSafeEqual } from "node:crypto";
+import { promisify } from "node:util";
+import {
+  createFamilyAccount,
+  createSession,
+  db,
+  deleteExpiredSessions,
+  deleteSession,
+  findSession,
+  getFamilyInfo,
+  findUserByEmail,
+  isValidStore,
+  initialData,
+  loadLegacyStore,
+  loadStore,
+  saveStore,
+  userCount,
+} from "./database.js";
+
+const app = express();
+const port = Number(process.env.PORT || 3001);
+const scrypt = promisify(scryptCallback);
+const sessionCookie = "catatuang_session";
+const sessionDurationMs = 7 * 24 * 60 * 60 * 1000;
+const maxPasswordLength = 128;
+const loginAttempts = new Map();
+
+app.use(express.json({ limit: "10mb" }));
+
+function normalizeEmail(value) {
+  return typeof value === "string" ? value.trim().toLowerCase() : "";
+}
+
+function isValidEmail(email) {
+  return email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
+function readSessionToken(request) {
+  const cookies = request.headers.cookie?.split(";") ?? [];
+  const cookie = cookies.map((part) => part.trim()).find((part) => part.startsWith(`${sessionCookie}=`));
+  return cookie?.slice(sessionCookie.length + 1) || "";
+}
+
+function hashToken(token) {
+  return createHash("sha256").update(token).digest("hex");
+}
+
+function setSessionCookie(response, token) {
+  const secure = process.env.NODE_ENV === "production" ? "; Secure" : "";
+  response.setHeader("Set-Cookie", `${sessionCookie}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${sessionDurationMs / 1000}${secure}`);
+}
+
+function clearSessionCookie(response) {
+  const secure = process.env.NODE_ENV === "production" ? "; Secure" : "";
+  response.setHeader("Set-Cookie", `${sessionCookie}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secure}`);
+}
+
+function issueSession(userId, response) {
+  const token = randomBytes(32).toString("base64url");
+  createSession(hashToken(token), userId, Date.now() + sessionDurationMs);
+  setSessionCookie(response, token);
+}
+
+function getRequestUser(request) {
+  const token = readSessionToken(request);
+  if (!token) return null;
+  deleteExpiredSessions(Date.now());
+  return findSession(hashToken(token), Date.now()) ?? null;
+}
+
+function requireAuth(request, response, next) {
+  const user = getRequestUser(request);
+  if (!user) {
+    response.status(401).json({ error: "Sesi berakhir. Silakan masuk kembali." });
+    return;
+  }
+  request.user = user;
+  next();
+}
+
+function recordFailedLogin(key) {
+  const now = Date.now();
+  const attempt = loginAttempts.get(key);
+  if (!attempt || now - attempt.startedAt > 15 * 60 * 1000) {
+    loginAttempts.set(key, { count: 1, startedAt: now });
+    return;
+  }
+  attempt.count += 1;
+}
+
+function isLoginRateLimited(key) {
+  const attempt = loginAttempts.get(key);
+  return Boolean(attempt && attempt.count >= 8 && Date.now() - attempt.startedAt <= 15 * 60 * 1000);
+}
+
+app.get("/api/auth/status", (_request, response) => {
+  response.set("Cache-Control", "no-store").json({ hasUsers: userCount() > 0 });
+});
+
+app.get("/api/auth/me", (request, response) => {
+  const user = getRequestUser(request);
+  if (!user) {
+    response.set("Cache-Control", "no-store").json({ user: null });
+    return;
+  }
+  response.set("Cache-Control", "no-store").json({ user: { id: user.id, email: user.email } });
+});
+
+app.get("/api/family", requireAuth, (request, response) => {
+  const family = getFamilyInfo(request.user.id);
+  if (!family) {
+    response.status(404).json({ error: "Grup keluarga tidak ditemukan." });
+    return;
+  }
+  response.set("Cache-Control", "no-store").json({ family });
+});
+
+app.post("/api/auth/register", async (request, response) => {
+  const email = normalizeEmail(request.body?.email);
+  const password = request.body?.password;
+  const familyCode = typeof request.body?.familyCode === "string" ? request.body.familyCode.trim() : "";
+  const familyName = typeof request.body?.familyName === "string" ? request.body.familyName.trim() : "";
+  const passwordLength = typeof password === "string" ? Array.from(password).length : 0;
+  if (!isValidEmail(email) || passwordLength < 10 || passwordLength > maxPasswordLength || familyCode.length > 32 || familyName.length > 80) {
+    response.status(400).json({ error: "Periksa email, kata sandi (10–128 karakter), nama keluarga, dan kode undangan." });
+    return;
+  }
+  const passwordSalt = randomBytes(16).toString("hex");
+  const passwordHash = (await scrypt(password, passwordSalt, 64)).toString("hex");
+  try {
+    const initialStore = familyCode ? undefined : userCount() === 0 ? loadLegacyStore() : structuredClone(initialData);
+    const account = createFamilyAccount({ email, passwordSalt, passwordHash, familyCode, familyName, initialStore });
+    if (account.error === "family_not_found") {
+      response.status(404).json({ error: "Kode undangan keluarga tidak ditemukan." });
+      return;
+    }
+    issueSession(account.user.id, response);
+    response.status(201).json({ user: account.user, family: account.family });
+  } catch (error) {
+    if (error.code === "SQLITE_CONSTRAINT_UNIQUE") {
+      response.status(409).json({ error: "Email tersebut sudah terdaftar." });
+      return;
+    }
+    response.status(500).json({ error: "Akun tidak dapat dibuat." });
+  }
+});
+
+app.post("/api/auth/login", async (request, response) => {
+  const email = normalizeEmail(request.body?.email);
+  const password = request.body?.password;
+  const key = `${request.ip}:${email}`;
+  if (isLoginRateLimited(key)) {
+    response.status(429).json({ error: "Terlalu banyak percobaan. Coba lagi dalam 15 menit." });
+    return;
+  }
+  const user = findUserByEmail(email);
+  const validPasswordInput = typeof password === "string" && Array.from(password).length <= maxPasswordLength;
+  const passwordHash = user && validPasswordInput ? await scrypt(password, user.password_salt, 64) : randomBytes(64);
+  const storedHash = user ? Buffer.from(user.password_hash, "hex") : Buffer.alloc(64);
+  const matches = Boolean(user && storedHash.length === passwordHash.length && timingSafeEqual(storedHash, passwordHash));
+  if (!matches) {
+    recordFailedLogin(key);
+    response.status(401).json({ error: "Email atau kata sandi salah." });
+    return;
+  }
+  loginAttempts.delete(key);
+  issueSession(user.id, response);
+  response.set("Cache-Control", "no-store").json({ user: { id: user.id, email: user.email } });
+});
+
+app.post("/api/auth/logout", (request, response) => {
+  const token = readSessionToken(request);
+  if (token) deleteSession(hashToken(token));
+  clearSessionCookie(response);
+  response.status(200).json({ loggedOut: true });
+});
+
+app.get("/api/data", requireAuth, (request, response) => {
+  try {
+    response.set("Cache-Control", "no-store").json(loadStore(request.user.id));
+  } catch {
+    response.status(500).json({ error: "Data keluarga tidak dapat dibaca." });
+  }
+});
+
+app.put("/api/data", requireAuth, (request, response) => {
+  const { categories, transactions } = request.body ?? {};
+  if (!isValidStore({ categories, transactions })) {
+    response.status(400).json({ error: "Format data tidak valid." });
+    return;
+  }
+  try {
+    saveStore(request.user.id, { categories, transactions });
+    response.json({ saved: true });
+  } catch {
+    response.status(500).json({ error: "Data keluarga tidak dapat disimpan." });
+  }
+});
+
+app.listen(port, "127.0.0.1", () => {
+  console.log(`CatatUang server berjalan di http://127.0.0.1:${port}`);
+});
